@@ -611,6 +611,10 @@ impl ActorContext {
 		&self.0.sql
 	}
 
+	pub fn cypher(&self) -> super::cypher::CypherDb<'_> {
+		super::cypher::CypherDb::new(self)
+	}
+
 	/// Records whether the start command showed this actor's storage was never written.
 	pub(crate) fn set_new_actor_storage(&self, new_actor_storage: bool) {
 		self.0

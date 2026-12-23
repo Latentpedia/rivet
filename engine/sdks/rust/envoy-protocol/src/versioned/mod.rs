@@ -1,12 +1,13 @@
 use anyhow::Result;
 use vbare::{Bytes, DecodeError, DecodeErrorKind, Encode, EncodeError, Sink, Versioned};
 
-use crate::generated::{v8, v9, v10, v11, v12, v13, v14};
+use crate::generated::{v8, v9, v10, v11, v12, v13, v14, v15};
 
 mod v10_v11;
 mod v11_v12;
 mod v12_v13;
 mod v13_v14;
+mod v14_v15;
 mod v8_v9;
 mod v9_v10;
 
@@ -41,7 +42,9 @@ macro_rules! impl_versioned {
 		$up12:path,
 		$down13:path,
 		$up13:path,
-		$down14:path
+		$down14:path,
+		$up14:path,
+		$down15:path
 	) => {
 		impl $name {
 			fn refuse(self) -> Result<Self> {
@@ -58,7 +61,8 @@ macro_rules! impl_versioned {
 					| Self::V11(_)
 					| Self::V12(_)
 					| Self::V13(_)
-					| Self::V14(_) => {
+					| Self::V14(_)
+					| Self::V15(_) => {
 						anyhow::bail!("expected envoy protocol v8")
 					}
 				}
@@ -72,7 +76,8 @@ macro_rules! impl_versioned {
 					| Self::V11(_)
 					| Self::V12(_)
 					| Self::V13(_)
-					| Self::V14(_) => {
+					| Self::V14(_)
+					| Self::V15(_) => {
 						anyhow::bail!("expected envoy protocol v9")
 					}
 				}
@@ -86,7 +91,8 @@ macro_rules! impl_versioned {
 					| Self::V11(_)
 					| Self::V12(_)
 					| Self::V13(_)
-					| Self::V14(_) => {
+					| Self::V14(_)
+					| Self::V15(_) => {
 						anyhow::bail!("expected envoy protocol v10")
 					}
 				}
@@ -100,7 +106,8 @@ macro_rules! impl_versioned {
 					| Self::V10(_)
 					| Self::V12(_)
 					| Self::V13(_)
-					| Self::V14(_) => {
+					| Self::V14(_)
+					| Self::V15(_) => {
 						anyhow::bail!("expected envoy protocol v11")
 					}
 				}
@@ -114,7 +121,8 @@ macro_rules! impl_versioned {
 					| Self::V10(_)
 					| Self::V11(_)
 					| Self::V13(_)
-					| Self::V14(_) => {
+					| Self::V14(_)
+					| Self::V15(_) => {
 						anyhow::bail!("expected envoy protocol v12")
 					}
 				}
@@ -128,8 +136,39 @@ macro_rules! impl_versioned {
 					| Self::V10(_)
 					| Self::V11(_)
 					| Self::V12(_)
-					| Self::V14(_) => {
+					| Self::V14(_)
+					| Self::V15(_) => {
 						anyhow::bail!("expected envoy protocol v13")
+					}
+				}
+			}
+
+			fn v14_to_v15(self) -> Result<Self> {
+				match self {
+					Self::V14(x) => Ok(Self::V15($up14(x)?)),
+					Self::V8(_)
+					| Self::V9(_)
+					| Self::V10(_)
+					| Self::V11(_)
+					| Self::V12(_)
+					| Self::V13(_)
+					| Self::V15(_) => {
+						anyhow::bail!("expected envoy protocol v14")
+					}
+				}
+			}
+
+			fn v15_to_v14(self) -> Result<Self> {
+				match self {
+					Self::V15(x) => Ok(Self::V14($down15(x)?)),
+					Self::V8(_)
+					| Self::V9(_)
+					| Self::V10(_)
+					| Self::V11(_)
+					| Self::V12(_)
+					| Self::V13(_)
+					| Self::V14(_) => {
+						anyhow::bail!("expected envoy protocol v15")
 					}
 				}
 			}
@@ -142,7 +181,8 @@ macro_rules! impl_versioned {
 					| Self::V10(_)
 					| Self::V11(_)
 					| Self::V12(_)
-					| Self::V13(_) => {
+					| Self::V13(_)
+					| Self::V15(_) => {
 						anyhow::bail!("expected envoy protocol v14")
 					}
 				}
@@ -156,7 +196,8 @@ macro_rules! impl_versioned {
 					| Self::V10(_)
 					| Self::V11(_)
 					| Self::V12(_)
-					| Self::V14(_) => {
+					| Self::V14(_)
+					| Self::V15(_) => {
 						anyhow::bail!("expected envoy protocol v13")
 					}
 				}
@@ -170,7 +211,8 @@ macro_rules! impl_versioned {
 					| Self::V10(_)
 					| Self::V11(_)
 					| Self::V13(_)
-					| Self::V14(_) => {
+					| Self::V14(_)
+					| Self::V15(_) => {
 						anyhow::bail!("expected envoy protocol v12")
 					}
 				}
@@ -184,7 +226,8 @@ macro_rules! impl_versioned {
 					| Self::V10(_)
 					| Self::V12(_)
 					| Self::V13(_)
-					| Self::V14(_) => {
+					| Self::V14(_)
+					| Self::V15(_) => {
 						anyhow::bail!("expected envoy protocol v11")
 					}
 				}
@@ -198,7 +241,8 @@ macro_rules! impl_versioned {
 					| Self::V11(_)
 					| Self::V12(_)
 					| Self::V13(_)
-					| Self::V14(_) => {
+					| Self::V14(_)
+					| Self::V15(_) => {
 						anyhow::bail!("expected envoy protocol v10")
 					}
 				}
@@ -212,7 +256,8 @@ macro_rules! impl_versioned {
 					| Self::V11(_)
 					| Self::V12(_)
 					| Self::V13(_)
-					| Self::V14(_) => {
+					| Self::V14(_)
+					| Self::V15(_) => {
 						anyhow::bail!("expected envoy protocol v9")
 					}
 				}
@@ -220,9 +265,9 @@ macro_rules! impl_versioned {
 		}
 
 		impl Versioned for $name {
-			type Latest = v14::$name;
+			type Latest = v15::$name;
 
-			const LATEST: u16 = 14;
+			const LATEST: u16 = 15;
 
 			const UPGRADES: &'static [vbare::Converter<Self>] = &[
 				Self::refuse,
@@ -238,9 +283,11 @@ macro_rules! impl_versioned {
 				Self::v11_to_v12,
 				Self::v12_to_v13,
 				Self::v13_to_v14,
+				Self::v14_to_v15,
 			];
 
 			const DOWNGRADES: &'static [vbare::Converter<Self>] = &[
+				Self::v15_to_v14,
 				Self::v14_to_v13,
 				Self::v13_to_v12,
 				Self::v12_to_v11,
@@ -250,19 +297,21 @@ macro_rules! impl_versioned {
 			];
 
 			fn wrap_latest(latest: Self::Latest) -> Self {
-				Self::V14(latest)
+				Self::V15(latest)
 			}
 
 			fn unwrap_latest(self) -> Result<Self::Latest> {
 				match self {
-					Self::V14(x) => Ok(x),
-					Self::V8(_)
+					Self::V15(x) => Ok(x),
+					Self::V14(_)
+					| Self::V8(_)
 					| Self::V9(_)
 					| Self::V10(_)
 					| Self::V11(_)
 					| Self::V12(_)
-					| Self::V13(_) => {
-						anyhow::bail!("expected envoy protocol v14")
+					| Self::V13(_)
+					| Self::V15(_) => {
+						anyhow::bail!("expected envoy protocol v15")
 					}
 				}
 			}
@@ -275,6 +324,7 @@ macro_rules! impl_versioned {
 					11 => Ok(Self::V11(<v11::$name as vbare::Body>::from_body(body)?)),
 					12 => Ok(Self::V12(<v12::$name as vbare::Body>::from_body(body)?)),
 					13 => Ok(Self::V13(<v13::$name as vbare::Body>::from_body(body)?)),
+					14 => Ok(Self::V14(<v14::$name as vbare::Body>::from_body(body)?)),
 					_ => Err(unsupported(version)),
 				}
 			}
@@ -292,6 +342,7 @@ macro_rules! impl_versioned {
 					(Self::V12(x), 12) => x.encode(out),
 					(Self::V13(x), 13) => x.encode(out),
 					(Self::V14(x), 14) => x.encode(out),
+					(Self::V15(x), 15) => x.encode(out),
 					(
 						Self::V8(_)
 						| Self::V9(_)
@@ -299,7 +350,8 @@ macro_rules! impl_versioned {
 						| Self::V11(_)
 						| Self::V12(_)
 						| Self::V13(_)
-						| Self::V14(_),
+						| Self::V14(_)
+					| Self::V15(_),
 						_,
 					) => {
 						return Err(EncodeError::UnsupportedVersion(version));
@@ -321,6 +373,7 @@ pub enum ToEnvoy {
 	V12(v12::ToEnvoy),
 	V13(v13::ToEnvoy),
 	V14(v14::ToEnvoy),
+	V15(v15::ToEnvoy),
 }
 
 impl_versioned!(
@@ -336,7 +389,9 @@ impl_versioned!(
 	v12_v13::convert_to_envoy_v12_to_v13,
 	v12_v13::convert_to_envoy_v13_to_v12,
 	v13_v14::convert_to_envoy_v13_to_v14,
-	v13_v14::convert_to_envoy_v14_to_v13
+	v13_v14::convert_to_envoy_v14_to_v13,
+	v14_v15::convert_to_envoy_v14_to_v15,
+	v14_v15::convert_to_envoy_v15_to_v14
 );
 
 // MARK: ToRivet
@@ -349,6 +404,7 @@ pub enum ToRivet {
 	V12(v12::ToRivet),
 	V13(v13::ToRivet),
 	V14(v14::ToRivet),
+	V15(v15::ToRivet),
 }
 
 impl_versioned!(
@@ -364,7 +420,9 @@ impl_versioned!(
 	v12_v13::convert_to_rivet_v12_to_v13,
 	v12_v13::convert_to_rivet_v13_to_v12,
 	v13_v14::convert_to_rivet_v13_to_v14,
-	v13_v14::convert_to_rivet_v14_to_v13
+	v13_v14::convert_to_rivet_v14_to_v13,
+	v14_v15::convert_to_rivet_v14_to_v15,
+	v14_v15::convert_to_rivet_v15_to_v14
 );
 
 // MARK: ToPegboard
@@ -374,29 +432,69 @@ impl_versioned!(
 /// fail, and a reply to a request written below v14 takes the legacy acknowledgement instead.
 pub enum ToPegboard {
 	V14(v14::ToPegboard),
+	V15(v15::ToPegboard),
+}
+
+impl ToPegboard {
+	fn v14_to_v15(self) -> Result<Self> {
+		match self {
+			Self::V14(x) => Ok(Self::V15(v14_v15::convert_to_pegboard_v14_to_v15(x)?)),
+			Self::V15(_) => anyhow::bail!("expected envoy protocol v14"),
+		}
+	}
+
+	fn v15_to_v14(self) -> Result<Self> {
+		match self {
+			Self::V15(x) => Ok(Self::V14(v14_v15::convert_to_pegboard_v15_to_v14(x)?)),
+			Self::V14(_) => anyhow::bail!("expected envoy protocol v15"),
+		}
+	}
 }
 
 impl Versioned for ToPegboard {
-	type Latest = v14::ToPegboard;
+	type Latest = v15::ToPegboard;
 
-	const LATEST: u16 = 14;
+	const LATEST: u16 = 15;
+
+	const UPGRADES: &'static [vbare::Converter<Self>] = &[
+		|_| anyhow::bail!("envoy protocol versions below 14 have no ToPegboard"),
+		|_| anyhow::bail!("envoy protocol versions below 14 have no ToPegboard"),
+		|_| anyhow::bail!("envoy protocol versions below 14 have no ToPegboard"),
+		|_| anyhow::bail!("envoy protocol versions below 14 have no ToPegboard"),
+		|_| anyhow::bail!("envoy protocol versions below 14 have no ToPegboard"),
+		|_| anyhow::bail!("envoy protocol versions below 14 have no ToPegboard"),
+		|_| anyhow::bail!("envoy protocol versions below 14 have no ToPegboard"),
+		|_| anyhow::bail!("envoy protocol versions below 14 have no ToPegboard"),
+		|_| anyhow::bail!("envoy protocol versions below 14 have no ToPegboard"),
+		|_| anyhow::bail!("envoy protocol versions below 14 have no ToPegboard"),
+		|_| anyhow::bail!("envoy protocol versions below 14 have no ToPegboard"),
+		|_| anyhow::bail!("envoy protocol versions below 14 have no ToPegboard"),
+		|_| anyhow::bail!("envoy protocol versions below 14 have no ToPegboard"),
+		Self::v14_to_v15,
+	];
+
+	const DOWNGRADES: &'static [vbare::Converter<Self>] = &[Self::v15_to_v14];
 
 	fn wrap_latest(latest: Self::Latest) -> Self {
-		Self::V14(latest)
+		Self::V15(latest)
 	}
 
 	fn unwrap_latest(self) -> Result<Self::Latest> {
 		match self {
-			Self::V14(x) => Ok(x),
+			Self::V15(x) => Ok(x),
+			Self::V14(_) => anyhow::bail!("expected envoy protocol v15"),
 		}
 	}
 
-	fn decode_version(version: u16, _body: Bytes) -> std::result::Result<Self, DecodeError> {
-		Err(DecodeError::with_detail(
-			DecodeErrorKind::UnsupportedVersion,
-			0,
-			format!("envoy protocol v{version} has no ToPegboard, which v14 added"),
-		))
+	fn decode_version(version: u16, body: Bytes) -> std::result::Result<Self, DecodeError> {
+		match version {
+			14 => Ok(Self::V14(<v14::ToPegboard as vbare::Body>::from_body(body)?)),
+			_ => Err(DecodeError::with_detail(
+				DecodeErrorKind::UnsupportedVersion,
+				0,
+				format!("envoy protocol v{version} has no ToPegboard, which v14 added"),
+			)),
+		}
 	}
 
 	fn encode_version<S: Sink>(
@@ -406,7 +504,8 @@ impl Versioned for ToPegboard {
 	) -> std::result::Result<(), EncodeError> {
 		match (self, version) {
 			(Self::V14(x), 14) => x.encode(out),
-			(Self::V14(_), _) => return Err(EncodeError::UnsupportedVersion(version)),
+			(Self::V15(x), 15) => x.encode(out),
+			(Self::V14(_) | Self::V15(_), _) => return Err(EncodeError::UnsupportedVersion(version)),
 		}
 		Ok(())
 	}

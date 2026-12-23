@@ -1,5 +1,7 @@
 //! Connection-owned SQLite sessions and staging; databases are files in independently addressed filesystems.
 use sqlite_embedded_filesystem::page_protocol::{self, Stage, database};
+#[cfg(feature = "ladybug")]
+pub mod ladybug;
 mod lane_transport;
 mod remote;
 mod routing;
@@ -117,6 +119,9 @@ pub(crate) struct Sessions {
 	expiry_changed: Notify,
 	/// Whether page replies carry predicted pages, read from the runtime config per request.
 	server_prefetch: ServerPrefetch,
+	/// Optional co-located LadybugDB CSR runtime for 1:1 actor graph projection.
+	#[cfg(feature = "ladybug")]
+	ladybug: Option<ladybug::Runtime>,
 }
 
 /// The epoch that owns an actor's storage on a connection, as it was bound: by its start
@@ -376,6 +381,11 @@ struct Actor {
 	/// The page protocol state, shared with the remote session's in-process transport. Both
 	/// paths reach it only while holding this lane.
 	pages: Arc<Mutex<Pages>>,
+	/// Monotonically bumped on every durable SQLite write commit on this lane.
+	sqlite_commit_gen: u64,
+	/// Lazy 1:1 co-located LadybugDB CSR session bound to this actor incarnation.
+	#[cfg(feature = "ladybug")]
+	ladybug: Option<ladybug_embedded::Session>,
 }
 
 /// One actor's open database volume, for the current epoch: its SQLite file and staged
@@ -493,7 +503,178 @@ impl Sessions {
 			expiry: parking_lot::Mutex::new(IndexedDeadlineQueue::new()),
 			expiry_changed: Notify::new(),
 			server_prefetch,
+			#[cfg(feature = "ladybug")]
+			ladybug: None,
 		})
+	}
+
+	/// Enables co-located 1:1 LadybugDB CSR sessions bound to this `Sessions` instance's lanes.
+	#[cfg(feature = "ladybug")]
+	pub fn with_ladybug(mut self, config: ladybug_embedded::LadybugConfig) -> Self {
+		self.ladybug = Some(ladybug::Runtime::new(config));
+		self
+	}
+
+	/// Synchronizes `id`'s co-located 1:1 LadybugDB CSR cache from its Depot-backed SQLite
+	/// database under the exact same `OwnedEpoch` and lane lock as SQLite requests.
+	#[cfg(feature = "ladybug")]
+	#[allow(clippy::too_many_arguments)]
+	pub async fn ladybug_sync(
+		&self,
+		client: depot_client::Client,
+		id: Id,
+		epoch: u32,
+		create_unix_ms: i64,
+		bound_group: Option<GroupId>,
+		mode: ladybug_embedded::SyncMode,
+	) -> Result<ladybug_embedded::SyncStats> {
+		let runtime = self
+			.ladybug
+			.clone()
+			.context("ladybug CSR support is not enabled on this Sessions instance")?;
+		let env = client.env().clone();
+		let lane = self.lane(id).await?;
+		let (mut actor, mut pages) = Self::prepare(
+			&lane,
+			epoch,
+			create_unix_ms,
+			self.open_volume(client, id, create_unix_ms, bound_group),
+		)
+		.await?;
+		if pages.database.is_none() {
+			pages.database(self.remote.prefetch).await?;
+		}
+		ensure!(pages.stage.is_none(), "staged SQLite commit in progress");
+		let fs = pages.fs()?.clone();
+		drop(pages);
+		if actor.session.is_none() {
+			let session = remote::open_session(
+				env.clone(),
+				actor.pages.clone(),
+				fs,
+				Arc::downgrade(&lane),
+				format!("envoy-remote-sqlite-{}", env.rng("sqlite.vfs").uuid_v4()),
+				id.to_string(),
+				epoch,
+				&self.remote.pool,
+				sqlite_embedded::guard::ConnectionGuard {
+					max_page_count: 0,
+					max_result_bytes: self.remote.max_response_bytes as u64,
+					..Default::default()
+				},
+			)
+			.await?;
+			actor.session = Some(session);
+		}
+		let sqlite_handle = actor
+			.session
+			.as_ref()
+			.context("remote SQL session")?
+			.database_handle();
+		let existing = actor.ladybug.take();
+		let (session, stats) = ladybug::sync_session(
+			&runtime,
+			&id.to_string(),
+			create_unix_ms,
+			existing,
+			sqlite_handle,
+			mode,
+		)
+		.await?;
+		actor.ladybug = Some(session);
+		lane.check()?;
+		drop(actor);
+		self.schedule_expiry(&env, id)?;
+		Ok(stats)
+	}
+
+	/// Runs a parameterized Cypher query against `id`'s co-located 1:1 LadybugDB CSR cache,
+	/// lazily syncing first when `synced_gen < min_gen.unwrap_or(actor.sqlite_commit_gen)`.
+	#[cfg(feature = "ladybug")]
+	#[allow(clippy::too_many_arguments)]
+	pub async fn ladybug_query(
+		&self,
+		client: depot_client::Client,
+		id: Id,
+		epoch: u32,
+		create_unix_ms: i64,
+		bound_group: Option<GroupId>,
+		cypher: String,
+		params: Vec<(String, ladybug_embedded::CypherValue)>,
+		attached: Vec<ladybug_embedded::AttachedPartition>,
+		min_gen: Option<u64>,
+	) -> Result<ladybug_embedded::QueryResult> {
+		let runtime = self
+			.ladybug
+			.clone()
+			.context("ladybug CSR support is not enabled on this Sessions instance")?;
+		let env = client.env().clone();
+		let lane = self.lane(id).await?;
+		let (mut actor, mut pages) = Self::prepare(
+			&lane,
+			epoch,
+			create_unix_ms,
+			self.open_volume(client, id, create_unix_ms, bound_group),
+		)
+		.await?;
+		let required_gen = min_gen.unwrap_or(actor.sqlite_commit_gen);
+		let needs_sync = actor
+			.ladybug
+			.as_ref()
+			.is_none_or(|s| s.synced_gen() < required_gen);
+		if needs_sync {
+			if pages.database.is_none() {
+				pages.database(self.remote.prefetch).await?;
+			}
+			ensure!(pages.stage.is_none(), "staged SQLite commit in progress");
+			let fs = pages.fs()?.clone();
+			drop(pages);
+			if actor.session.is_none() {
+				let session = remote::open_session(
+					env.clone(),
+					actor.pages.clone(),
+					fs,
+					Arc::downgrade(&lane),
+					format!("envoy-remote-sqlite-{}", env.rng("sqlite.vfs").uuid_v4()),
+					id.to_string(),
+					epoch,
+					&self.remote.pool,
+					sqlite_embedded::guard::ConnectionGuard {
+						max_page_count: 0,
+						max_result_bytes: self.remote.max_response_bytes as u64,
+						..Default::default()
+					},
+				)
+				.await?;
+				actor.session = Some(session);
+			}
+			let sqlite_handle = actor
+				.session
+				.as_ref()
+				.context("remote SQL session")?
+				.database_handle();
+			let existing = actor.ladybug.take();
+			let (session, _) = ladybug::sync_session(
+				&runtime,
+				&id.to_string(),
+				create_unix_ms,
+				existing,
+				sqlite_handle,
+				ladybug_embedded::SyncMode::Auto,
+			)
+			.await?;
+			actor.ladybug = Some(session);
+		} else {
+			drop(pages);
+		}
+		let existing = actor.ladybug.take().context("ladybug session missing")?;
+		let (session, result) =
+			ladybug::query_session(&runtime, existing, cypher, params, attached).await?;
+		actor.ladybug = Some(session);
+		lane.check()?;
+		drop(actor);
+		self.schedule_expiry(&env, id)?;
+		Ok(result)
 	}
 
 	/// Legacy: makes the database opens of the actors `fallback` covers resolve the actor's
@@ -639,6 +820,10 @@ impl Sessions {
 		}
 		lane.retire();
 		actor.session = None;
+		#[cfg(feature = "ladybug")]
+		{
+			actor.ladybug = None;
+		}
 
 		// Retired native sessions keep their filesystem context, never this exclusive lease.
 		{
@@ -736,8 +921,12 @@ impl Sessions {
 			return Ok(());
 		}
 		let session = actor.session.take();
+		#[cfg(feature = "ladybug")]
+		let lb_session = actor.ladybug.take();
 		drop(actor);
 		drop(session);
+		#[cfg(feature = "ladybug")]
+		drop(lb_session);
 		Ok(())
 	}
 
@@ -1211,6 +1400,10 @@ impl Sessions {
 				.map_or(actor.epoch, |fenced| wrapping_max(fenced, actor.epoch));
 			actor.fenced_through = Some(fenced);
 			actor.session = None;
+			#[cfg(feature = "ladybug")]
+			{
+				actor.ladybug = None;
+			}
 			pages.stage = None;
 			if let Some(database) = pages.database.as_mut() {
 				database.shutdown_prefetch().await;
@@ -1234,6 +1427,10 @@ impl Sessions {
 			// A new epoch drops open SQL transactions and staged commits, retaining the
 			// exclusive filesystem owner instead of claiming it on every request.
 			actor.session = None;
+			#[cfg(feature = "ladybug")]
+			{
+				actor.ladybug = None;
+			}
 			pages.stage = None;
 			lane.bind_epoch(epoch)?;
 			actor.epoch = epoch;
@@ -1302,12 +1499,19 @@ impl Sessions {
 						actor.session = Some(session);
 					}
 					let fenced = || fs.is_fenced();
+					let is_write = remote::is_mutating(&request);
 					let session = actor.session.as_ref().context("remote SQL session")?;
 					let reply =
 						remote::execute(session, self.remote.max_response_bytes, fenced, request)
 							.await;
 					if reply.is_err() {
 						actor.session = None;
+						#[cfg(feature = "ladybug")]
+						{
+							actor.ladybug = None;
+						}
+					} else if is_write {
+						actor.sqlite_commit_gen = actor.sqlite_commit_gen.saturating_add(1);
 					}
 					lane.check()?;
 					drop(actor);
@@ -1329,8 +1533,16 @@ impl Sessions {
 			let database = database.as_mut().context("SQLite database is not open")?;
 			let guard = lane.guard();
 			database.set_server_prefetch((lane.server_prefetch)());
+			let is_commit = matches!(
+				message,
+				p::ToRivet::ToRivetSqliteCommitRequest(_)
+					| p::ToRivet::ToRivetSqliteCommitFinalizeRequest(_)
+			);
 			let result =
 				execute_pages(&env, guard.as_ref(), lane.refusal, stage, database, message).await;
+			if result.is_ok() && is_commit {
+				actor.sqlite_commit_gen = actor.sqlite_commit_gen.saturating_add(1);
+			}
 			lane.check()?;
 			result
 		})

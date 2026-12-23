@@ -893,6 +893,8 @@ fn expected_class(first: &p::ToEnvoy) -> Result<universalpubsub::RequestClass> {
 		| p::ToEnvoy::ToEnvoySqliteExecResponse(_)
 		| p::ToEnvoy::ToEnvoySqliteExecuteResponse(_)
 		| p::ToEnvoy::ToEnvoySqliteExecuteBatchResponse(_)
+		| p::ToEnvoy::ToEnvoyCypherQueryResponse(_)
+		| p::ToEnvoy::ToEnvoyCypherSyncResponse(_)
 		| p::ToEnvoy::ToEnvoyPreConnect(_) => {
 			bail!("unexpected first message on an envoy stream")
 		}
@@ -1599,7 +1601,9 @@ fn refuse_inbound(conn: &Connection, message: p::ToRivet) -> Result<()> {
 		| p::ToRivet::ToRivetSqliteCommitFinalizeRequest(_)
 		| p::ToRivet::ToRivetSqliteExecRequest(_)
 		| p::ToRivet::ToRivetSqliteExecuteRequest(_)
-		| p::ToRivet::ToRivetSqliteExecuteBatchRequest(_) => {
+		| p::ToRivet::ToRivetSqliteExecuteBatchRequest(_)
+		| p::ToRivet::ToRivetCypherQueryRequest(_)
+		| p::ToRivet::ToRivetCypherSyncRequest(_) => {
 			crate::sqlite::inbound_overloaded_failure(&message, STORAGE_LANE_RETRY_AFTER_MS)?
 		}
 		_ => bail!("envoy inbound queue full; reconnect to replay unacknowledged work"),
@@ -2069,7 +2073,9 @@ async fn handle_ws_msg(
 		| p::ToRivet::ToRivetSqliteCommitFinalizeRequest(_)
 		| p::ToRivet::ToRivetSqliteExecRequest(_)
 		| p::ToRivet::ToRivetSqliteExecuteRequest(_)
-		| p::ToRivet::ToRivetSqliteExecuteBatchRequest(_) => {
+		| p::ToRivet::ToRivetSqliteExecuteBatchRequest(_)
+		| p::ToRivet::ToRivetCypherQueryRequest(_)
+		| p::ToRivet::ToRivetCypherSyncRequest(_) => {
 			let actor_id = crate::sqlite::actor_id(&msg)?.to_owned();
 			let Some(handle) =
 				inbound_actor_handle(conn, tasks, &actor_id, OwnershipUse::Storage).await?

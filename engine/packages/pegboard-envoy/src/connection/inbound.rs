@@ -66,6 +66,8 @@ pub(super) fn is_storage(message: &p::ToRivet) -> bool {
 			| p::ToRivet::ToRivetSqliteExecRequest(_)
 			| p::ToRivet::ToRivetSqliteExecuteRequest(_)
 			| p::ToRivet::ToRivetSqliteExecuteBatchRequest(_)
+			| p::ToRivet::ToRivetCypherQueryRequest(_)
+			| p::ToRivet::ToRivetCypherSyncRequest(_)
 	)
 }
 

@@ -173,6 +173,10 @@ impl<A: Actor> Ctx<A> {
 		self.inner.sql()
 	}
 
+	pub fn cypher(&self) -> rivetkit_core::actor::CypherDb<'_> {
+		self.inner.cypher()
+	}
+
 	pub fn schedule(&self) -> Schedule<'_> {
 		Schedule { inner: &self.inner }
 	}

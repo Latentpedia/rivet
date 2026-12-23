@@ -561,6 +561,8 @@ fn to_rivet_kind(message: &protocol::ToRivet) -> &'static str {
 		protocol::ToRivet::ToRivetSqliteExecRequest(_) => "sqlite_exec",
 		protocol::ToRivet::ToRivetSqliteExecuteRequest(_) => "sqlite_execute",
 		protocol::ToRivet::ToRivetSqliteExecuteBatchRequest(_) => "sqlite_execute_batch",
+		protocol::ToRivet::ToRivetCypherQueryRequest(_) => "cypher_query",
+		protocol::ToRivet::ToRivetCypherSyncRequest(_) => "cypher_sync",
 		protocol::ToRivet::ToRivetTunnelMessage(_) => "tunnel_message",
 		protocol::ToRivet::ToRivetRouteClosed => "route_closed",
 	}

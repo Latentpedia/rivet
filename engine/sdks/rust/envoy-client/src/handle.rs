@@ -762,6 +762,34 @@ impl EnvoyHandle {
 		}
 	}
 
+	pub async fn cypher_query(
+		&self,
+		request: protocol::CypherQueryRequest,
+	) -> anyhow::Result<protocol::CypherQueryResponse> {
+		match self
+			.send_remote_sqlite_request(RemoteSqliteRequest::CypherQuery(request), None)
+			.await?
+			.response
+		{
+			RemoteSqliteResponse::CypherQuery(response) => Ok(response),
+			_ => anyhow::bail!("unexpected cypher query response type"),
+		}
+	}
+
+	pub async fn cypher_sync(
+		&self,
+		request: protocol::CypherSyncRequest,
+	) -> anyhow::Result<protocol::CypherSyncResponse> {
+		match self
+			.send_remote_sqlite_request(RemoteSqliteRequest::CypherSync(request), None)
+			.await?
+			.response
+		{
+			RemoteSqliteResponse::CypherSync(response) => Ok(response),
+			_ => anyhow::bail!("unexpected cypher sync response type"),
+		}
+	}
+
 	/// Executes remote SQLite on one exact WebSocket session and returns the
 	/// session that carried the response. Passing `None` allows an unsent request
 	/// to wait for the next connection; passing `Some` fails before sending if

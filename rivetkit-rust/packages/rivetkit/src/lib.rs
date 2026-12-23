@@ -29,6 +29,9 @@ pub use crate::{
 	typed_client::{IntoActorKey, TypedActorConnection, TypedActorHandle, TypedClientExt},
 };
 pub use rivetkit_client as client;
+pub use rivetkit_core::actor::{
+	CypherDb, CypherQueryResult, CypherSyncMode, CypherSyncResult, CypherValue,
+};
 pub use rivetkit_core::actor::schedule::{
 	CronFire, ScheduleErrorInfo, ScheduleKind, ScheduledEventInfo, ScheduledFireInfo,
 };

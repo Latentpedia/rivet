@@ -340,6 +340,18 @@ pub fn stringify_to_rivet(message: &protocol::ToRivet) -> String {
 				val.data.statements.len()
 			)
 		}
+		protocol::ToRivet::ToRivetCypherQueryRequest(val) => {
+			format!(
+				"ToRivetCypherQueryRequest{{requestId: {}, actorId: \"{}\", generation: {}}}",
+				val.request_id, val.data.actor_id, val.data.generation
+			)
+		}
+		protocol::ToRivet::ToRivetCypherSyncRequest(val) => {
+			format!(
+				"ToRivetCypherSyncRequest{{requestId: {}, actorId: \"{}\", generation: {}}}",
+				val.request_id, val.data.actor_id, val.data.generation
+			)
+		}
 		protocol::ToRivet::ToRivetRouteClosed => "ToRivetRouteClosed".to_string(),
 		protocol::ToRivet::ToRivetTunnelMessage(val) => {
 			format!(
@@ -423,6 +435,18 @@ pub fn stringify_to_envoy(message: &protocol::ToEnvoy) -> String {
 		protocol::ToEnvoy::ToEnvoySqliteExecuteBatchResponse(val) => {
 			format!(
 				"ToEnvoySqliteExecuteBatchResponse{{requestId: {}}}",
+				val.request_id
+			)
+		}
+		protocol::ToEnvoy::ToEnvoyCypherQueryResponse(val) => {
+			format!(
+				"ToEnvoyCypherQueryResponse{{requestId: {}}}",
+				val.request_id
+			)
+		}
+		protocol::ToEnvoy::ToEnvoyCypherSyncResponse(val) => {
+			format!(
+				"ToEnvoyCypherSyncResponse{{requestId: {}}}",
 				val.request_id
 			)
 		}

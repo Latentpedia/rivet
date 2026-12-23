@@ -86,6 +86,8 @@ pub enum RemoteSqliteRequest {
 	Exec(protocol::SqliteExecRequest),
 	Execute(protocol::SqliteExecuteRequest),
 	ExecuteBatch(protocol::SqliteExecuteBatchRequest),
+	CypherQuery(protocol::CypherQueryRequest),
+	CypherSync(protocol::CypherSyncRequest),
 }
 
 #[derive(Debug)]
@@ -93,6 +95,8 @@ pub enum RemoteSqliteResponse {
 	Exec(protocol::SqliteExecResponse),
 	Execute(protocol::SqliteExecuteResponse),
 	ExecuteBatch(protocol::SqliteExecuteBatchResponse),
+	CypherQuery(protocol::CypherQueryResponse),
+	CypherSync(protocol::CypherSyncResponse),
 }
 
 #[derive(Debug)]
@@ -107,6 +111,8 @@ impl RemoteSqliteRequest {
 			RemoteSqliteRequest::Exec(_) => "exec",
 			RemoteSqliteRequest::Execute(_) => "execute",
 			RemoteSqliteRequest::ExecuteBatch(_) => "execute_batch",
+			RemoteSqliteRequest::CypherQuery(_) => "cypher_query",
+			RemoteSqliteRequest::CypherSync(_) => "cypher_sync",
 		}
 	}
 
@@ -115,6 +121,12 @@ impl RemoteSqliteRequest {
 			RemoteSqliteRequest::Exec(request) => (&request.actor_id, request.generation),
 			RemoteSqliteRequest::Execute(request) => (&request.actor_id, request.generation),
 			RemoteSqliteRequest::ExecuteBatch(request) => (&request.actor_id, request.generation),
+			RemoteSqliteRequest::CypherQuery(request) => {
+				(&request.actor_id, u64::from(request.generation))
+			}
+			RemoteSqliteRequest::CypherSync(request) => {
+				(&request.actor_id, u64::from(request.generation))
+			}
 		}
 	}
 
@@ -123,6 +135,8 @@ impl RemoteSqliteRequest {
 			RemoteSqliteRequest::Exec(_) => "remote_exec",
 			RemoteSqliteRequest::Execute(_) => "remote_execute",
 			RemoteSqliteRequest::ExecuteBatch(_) => "remote_execute_batch",
+			RemoteSqliteRequest::CypherQuery(_) => "cypher_query",
+			RemoteSqliteRequest::CypherSync(_) => "cypher_sync",
 		}
 	}
 }
@@ -308,6 +322,30 @@ pub async fn handle_remote_sqlite_execute_batch_response(
 	);
 }
 
+pub async fn handle_cypher_query_response(
+	ctx: &mut EnvoyContext,
+	response: protocol::ToEnvoyCypherQueryResponse,
+) {
+	handle_remote_sqlite_response(
+		ctx,
+		response.request_id,
+		RemoteSqliteResponse::CypherQuery(response.data),
+		"cypher_query",
+	);
+}
+
+pub async fn handle_cypher_sync_response(
+	ctx: &mut EnvoyContext,
+	response: protocol::ToEnvoyCypherSyncResponse,
+) {
+	handle_remote_sqlite_response(
+		ctx,
+		response.request_id,
+		RemoteSqliteResponse::CypherSync(response.data),
+		"cypher_sync",
+	);
+}
+
 fn handle_sqlite_response(
 	ctx: &mut EnvoyContext,
 	request_id: u32,
@@ -396,7 +434,9 @@ fn indeterminate_reply(response: &RemoteSqliteResponse) -> Option<&protocol::Sql
 		| RemoteSqliteResponse::Execute(protocol::SqliteExecuteResponse::SqliteExecuteOk(_))
 		| RemoteSqliteResponse::ExecuteBatch(
 			protocol::SqliteExecuteBatchResponse::SqliteExecuteBatchOk(_),
-		) => return None,
+		)
+		| RemoteSqliteResponse::CypherQuery(_)
+		| RemoteSqliteResponse::CypherSync(_) => return None,
 	};
 	if error.group == "sqlite" && error.code == "remote_indeterminate_result" {
 		Some(error)
@@ -536,6 +576,18 @@ pub fn remote_sqlite_request_to_message(
 			protocol::ToRivet::ToRivetSqliteExecuteBatchRequest(
 				protocol::ToRivetSqliteExecuteBatchRequest { request_id, data },
 			)
+		}
+		RemoteSqliteRequest::CypherQuery(data) => {
+			protocol::ToRivet::ToRivetCypherQueryRequest(protocol::ToRivetCypherQueryRequest {
+				request_id,
+				data,
+			})
+		}
+		RemoteSqliteRequest::CypherSync(data) => {
+			protocol::ToRivet::ToRivetCypherSyncRequest(protocol::ToRivetCypherSyncRequest {
+				request_id,
+				data,
+			})
 		}
 	}
 }

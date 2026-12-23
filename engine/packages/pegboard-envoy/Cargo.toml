@@ -7,7 +7,12 @@ license.workspace = true
 edition.workspace = true
 autotests = false
 
+[features]
+default = []
+ladybug = ["dep:ladybug-embedded"]
+
 [dependencies]
+ladybug-embedded = { path = "../ladybug-embedded", optional = true }
 rivet-metrics.workspace = true
 lazy_static.workspace = true
 async-trait.workspace = true

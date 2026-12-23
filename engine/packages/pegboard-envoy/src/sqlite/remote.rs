@@ -20,6 +20,34 @@ pub(super) struct Session {
 	unconfirmed_operation: Arc<OnceLock<UnconfirmedDepotOperation>>,
 }
 
+#[cfg(feature = "ladybug")]
+impl Session {
+	pub(super) fn database_handle(&self) -> NativeDatabaseHandle {
+		self.database.clone()
+	}
+}
+
+/// Conservatively classifies whether a remote SQL request may mutate database state.
+pub(super) fn is_mutating(request: &RemoteRequest) -> bool {
+	fn sql_mutates(sql: &str) -> bool {
+		let trimmed = sql.trim_start();
+		let upper = trimmed
+			.get(..trimmed.len().min(12))
+			.unwrap_or(trimmed)
+			.to_ascii_uppercase();
+		!(upper.starts_with("SELECT") || upper.starts_with("EXPLAIN") || upper.starts_with("PRAGMA"))
+	}
+	match request {
+		RemoteRequest::Exec(req) => sql_mutates(&req.data.sql),
+		RemoteRequest::Execute(req) => sql_mutates(&req.data.sql),
+		RemoteRequest::ExecuteBatch(req) => req
+			.data
+			.statements
+			.iter()
+			.any(|stmt| sql_mutates(&stmt.sql)),
+	}
+}
+
 impl Drop for Session {
 	fn drop(&mut self) {
 		self.database.request_close();

@@ -29,7 +29,8 @@ use crate::metrics;
 use crate::sqlite::{
 	RemoteSqliteRequest, RemoteSqliteRequestEntry, RemoteSqliteResponseEnvelope, SqliteRequest,
 	SqliteRequestEntry, SqliteResponse, fail_remote_sqlite_requests_with_shutdown,
-	fail_sqlite_requests_with_shutdown, handle_remote_sqlite_exec_response,
+	fail_sqlite_requests_with_shutdown, handle_cypher_query_response, handle_cypher_sync_response,
+	handle_remote_sqlite_exec_response,
 	handle_remote_sqlite_execute_batch_response, handle_remote_sqlite_execute_response,
 	handle_remote_sqlite_request, handle_sqlite_commit_finalize_response,
 	handle_sqlite_commit_response, handle_sqlite_commit_stage_begin_response,
@@ -1076,6 +1077,12 @@ async fn handle_conn_message(
 		}
 		protocol::ToEnvoy::ToEnvoySqliteExecuteBatchResponse(response) => {
 			handle_remote_sqlite_execute_batch_response(ctx, response).await;
+		}
+		protocol::ToEnvoy::ToEnvoyCypherQueryResponse(response) => {
+			handle_cypher_query_response(ctx, response).await;
+		}
+		protocol::ToEnvoy::ToEnvoyCypherSyncResponse(response) => {
+			handle_cypher_sync_response(ctx, response).await;
 		}
 		protocol::ToEnvoy::ToEnvoyTunnelMessage(tunnel_msg) => {
 			handle_tunnel_message(ctx, session, tunnel_msg).await;

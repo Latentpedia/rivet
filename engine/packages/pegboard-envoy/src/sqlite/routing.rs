@@ -18,6 +18,8 @@ pub(crate) fn actor_id(message: &p::ToRivet) -> Result<&str> {
 		p::ToRivet::ToRivetSqliteExecRequest(req) => &req.data.actor_id,
 		p::ToRivet::ToRivetSqliteExecuteRequest(req) => &req.data.actor_id,
 		p::ToRivet::ToRivetSqliteExecuteBatchRequest(req) => &req.data.actor_id,
+		p::ToRivet::ToRivetCypherQueryRequest(req) => &req.data.actor_id,
+		p::ToRivet::ToRivetCypherSyncRequest(req) => &req.data.actor_id,
 		p::ToRivet::ToRivetMetadata(_)
 		| p::ToRivet::ToRivetEvents(_)
 		| p::ToRivet::ToRivetAckCommands(_)
@@ -40,6 +42,8 @@ pub(crate) fn expected_epoch(message: &p::ToRivet) -> Option<u64> {
 		p::ToRivet::ToRivetSqliteExecRequest(req) => Some(u64::from(req.data.generation)),
 		p::ToRivet::ToRivetSqliteExecuteRequest(req) => Some(u64::from(req.data.generation)),
 		p::ToRivet::ToRivetSqliteExecuteBatchRequest(req) => Some(u64::from(req.data.generation)),
+		p::ToRivet::ToRivetCypherQueryRequest(req) => Some(u64::from(req.data.generation)),
+		p::ToRivet::ToRivetCypherSyncRequest(req) => Some(u64::from(req.data.generation)),
 		p::ToRivet::ToRivetMetadata(_)
 		| p::ToRivet::ToRivetEvents(_)
 		| p::ToRivet::ToRivetAckCommands(_)
@@ -119,18 +123,28 @@ pub(crate) async fn request(
 	let reply_to = ReplyTo::of(&message)?;
 	let span = tracing::trace_span!(target: "sqlite_prefetch::trace", "sqlite_request",
         wire_request_id = reply_to.request_id, wire_kind = ?reply_to.kind);
-	let result = super::trace_scope::scope(
-		span,
-		sessions.execute(
-			ctx.depot(),
-			id,
-			epoch,
-			bound.create_unix_ms,
-			bound.group,
-			message,
-		),
-	)
-	.await;
+	let result = match message {
+		p::ToRivet::ToRivetCypherQueryRequest(req) => {
+			cypher_query_request(ctx, sessions, id, epoch, bound, req).await
+		}
+		p::ToRivet::ToRivetCypherSyncRequest(req) => {
+			cypher_sync_request(ctx, sessions, id, epoch, bound, req).await
+		}
+		other => {
+			super::trace_scope::scope(
+				span,
+				sessions.execute(
+					ctx.depot(),
+					id,
+					epoch,
+					bound.create_unix_ms,
+					bound.group,
+					other,
+				),
+			)
+			.await
+		}
+	};
 
 	match result {
 		Ok(reply) => Ok(reply),
@@ -320,6 +334,8 @@ enum RequestKind {
 	Exec,
 	Execute,
 	ExecuteBatch,
+	CypherQuery,
+	CypherSync,
 }
 
 impl ReplyTo {
@@ -346,6 +362,12 @@ impl ReplyTo {
 			p::ToRivet::ToRivetSqliteExecuteRequest(req) => (RequestKind::Execute, req.request_id),
 			p::ToRivet::ToRivetSqliteExecuteBatchRequest(req) => {
 				(RequestKind::ExecuteBatch, req.request_id)
+			}
+			p::ToRivet::ToRivetCypherQueryRequest(req) => {
+				(RequestKind::CypherQuery, req.request_id)
+			}
+			p::ToRivet::ToRivetCypherSyncRequest(req) => {
+				(RequestKind::CypherSync, req.request_id)
 			}
 			p::ToRivet::ToRivetMetadata(_)
 			| p::ToRivet::ToRivetEvents(_)
@@ -397,6 +419,175 @@ impl ReplyTo {
 				ToEnvoySqliteExecuteBatchResponse,
 				SqliteExecuteBatchResponse
 			),
+			RequestKind::CypherQuery => {
+				p::ToEnvoy::ToEnvoyCypherQueryResponse(p::ToEnvoyCypherQueryResponse {
+					request_id,
+					data: p::CypherQueryResponse::CypherErrorResponse(p::CypherErrorResponse {
+						group: group.to_string().into(),
+						code: code.to_string().into(),
+						message: error.message,
+					}),
+				})
+			}
+			RequestKind::CypherSync => {
+				p::ToEnvoy::ToEnvoyCypherSyncResponse(p::ToEnvoyCypherSyncResponse {
+					request_id,
+					data: p::CypherSyncResponse::CypherErrorResponse(p::CypherErrorResponse {
+						group: group.to_string().into(),
+						code: code.to_string().into(),
+						message: error.message,
+					}),
+				})
+			}
 		}
+	}
+}
+
+#[cfg(feature = "ladybug")]
+fn cypher_value_from_wire(v: p::CypherValue) -> ladybug_embedded::CypherValue {
+	match v {
+		p::CypherValue::CypherNull => ladybug_embedded::CypherValue::Null,
+		p::CypherValue::CypherBool(b) => ladybug_embedded::CypherValue::Bool(b.value),
+		p::CypherValue::CypherInt64(i) => ladybug_embedded::CypherValue::Int64(i.value),
+		p::CypherValue::CypherDouble(d) => ladybug_embedded::CypherValue::Double(d.value),
+		p::CypherValue::CypherString(s) => ladybug_embedded::CypherValue::String(s.value.to_string()),
+	}
+}
+
+#[cfg(feature = "ladybug")]
+fn cypher_value_to_wire(v: ladybug_embedded::CypherValue) -> p::CypherValue {
+	match v {
+		ladybug_embedded::CypherValue::Null => p::CypherValue::CypherNull,
+		ladybug_embedded::CypherValue::Bool(value) => p::CypherValue::CypherBool(p::CypherBool { value }),
+		ladybug_embedded::CypherValue::Int64(value) => p::CypherValue::CypherInt64(p::CypherInt64 { value }),
+		ladybug_embedded::CypherValue::Double(value) => p::CypherValue::CypherDouble(p::CypherDouble { value }),
+		ladybug_embedded::CypherValue::String(value) => p::CypherValue::CypherString(p::CypherString { value: value.into() }),
+	}
+}
+
+async fn cypher_query_request(
+	#[allow(unused_variables)] ctx: &EngineContext,
+	#[allow(unused_variables)] sessions: &Sessions,
+	#[allow(unused_variables)] id: Id,
+	#[allow(unused_variables)] epoch: u32,
+	#[allow(unused_variables)] bound: super::OwnedEpoch,
+	req: p::ToRivetCypherQueryRequest,
+) -> Result<p::ToEnvoy> {
+	#[cfg(feature = "ladybug")]
+	{
+		let params: Vec<(String, ladybug_embedded::CypherValue)> = req
+			.data
+			.params
+			.into_iter()
+			.map(|param| (param.name.to_string(), cypher_value_from_wire(param.value)))
+			.collect();
+		let res = sessions
+			.ladybug_query(
+				ctx.depot(),
+				id,
+				epoch,
+				bound.create_unix_ms,
+				bound.group,
+				req.data.query.to_string(),
+				params,
+				Vec::new(),
+				req.data.min_generation,
+			)
+			.await;
+		return Ok(p::ToEnvoy::ToEnvoyCypherQueryResponse(
+			p::ToEnvoyCypherQueryResponse {
+				request_id: req.request_id,
+				data: match res {
+					Ok(ok) => p::CypherQueryResponse::CypherQueryOk(p::CypherQueryOk {
+						columns: ok.columns.into_iter().map(Into::into).collect(),
+						rows: ok
+							.rows
+							.into_iter()
+							.map(|row| row.into_iter().map(cypher_value_to_wire).collect())
+							.collect(),
+						synced_gen: ok.synced_gen,
+					}),
+					Err(e) => p::CypherQueryResponse::CypherErrorResponse(p::CypherErrorResponse {
+						group: "cypher".into(),
+						code: "query_error".into(),
+						message: e.to_string().into(),
+					}),
+				},
+			},
+		));
+	}
+	#[cfg(not(feature = "ladybug"))]
+	{
+		Ok(p::ToEnvoy::ToEnvoyCypherQueryResponse(
+			p::ToEnvoyCypherQueryResponse {
+				request_id: req.request_id,
+				data: p::CypherQueryResponse::CypherErrorResponse(p::CypherErrorResponse {
+					group: "cypher".into(),
+					code: "unavailable".into(),
+					message: "pegboard-envoy was built without the `ladybug` feature".into(),
+				}),
+			},
+		))
+	}
+}
+
+async fn cypher_sync_request(
+	#[allow(unused_variables)] ctx: &EngineContext,
+	#[allow(unused_variables)] sessions: &Sessions,
+	#[allow(unused_variables)] id: Id,
+	#[allow(unused_variables)] epoch: u32,
+	#[allow(unused_variables)] bound: super::OwnedEpoch,
+	req: p::ToRivetCypherSyncRequest,
+) -> Result<p::ToEnvoy> {
+	#[cfg(feature = "ladybug")]
+	{
+		let mode = match req.data.mode {
+			p::CypherSyncMode::Auto => ladybug_embedded::SyncMode::Auto,
+			p::CypherSyncMode::Incremental => ladybug_embedded::SyncMode::Incremental,
+			p::CypherSyncMode::ForceRebuild => ladybug_embedded::SyncMode::ForceRebuild,
+		};
+		let res = sessions
+			.ladybug_sync(
+				ctx.depot(),
+				id,
+				epoch,
+				bound.create_unix_ms,
+				bound.group,
+				mode,
+			)
+			.await;
+		return Ok(p::ToEnvoy::ToEnvoyCypherSyncResponse(
+			p::ToEnvoyCypherSyncResponse {
+				request_id: req.request_id,
+				data: match res {
+					Ok(ok) => p::CypherSyncResponse::CypherSyncOk(p::CypherSyncOk {
+						tables_synced: ok.tables_synced,
+						rows_upserted: ok.rows_upserted,
+						rows_deleted: ok.rows_deleted,
+						synced_gen: ok.synced_gen,
+						rebuilt: ok.rebuilt,
+						via: ok.via.into(),
+					}),
+					Err(e) => p::CypherSyncResponse::CypherErrorResponse(p::CypherErrorResponse {
+						group: "cypher".into(),
+						code: "sync_error".into(),
+						message: e.to_string().into(),
+					}),
+				},
+			},
+		));
+	}
+	#[cfg(not(feature = "ladybug"))]
+	{
+		Ok(p::ToEnvoy::ToEnvoyCypherSyncResponse(
+			p::ToEnvoyCypherSyncResponse {
+				request_id: req.request_id,
+				data: p::CypherSyncResponse::CypherErrorResponse(p::CypherErrorResponse {
+					group: "cypher".into(),
+					code: "unavailable".into(),
+					message: "pegboard-envoy was built without the `ladybug` feature".into(),
+				}),
+			},
+		))
 	}
 }

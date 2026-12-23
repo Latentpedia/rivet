@@ -1,7 +1,7 @@
 //! Placement observations and deadlines live in the existing coordinator core.
 
 use super::{State, grant, reconfiguration};
-use crate::balancing_config::TabletBalancingConfig;
+use crate::balancing_config::{TabletBalancingConfig, TabletLoadPolicy};
 use crate::tablet_coordinator_machine::{
 	Effects,
 	effect::Effect,
@@ -74,6 +74,23 @@ pub struct Settings {
 	/// treating them as gone. Defaults to 600000 ms (10 minutes).
 	pub planned_stop_missing_worker_ms: u64,
 	pub max_disk_probes: u32,
+	#[serde(default)]
+	pub load_policy: TabletLoadPolicy,
+	#[serde(default)]
+	pub min_rebalance_improvement_ppm: u64,
+	#[serde(default = "default_load_metrics_staleness_ms")]
+	pub load_metrics_staleness_ms: u64,
+	#[serde(default)]
+	pub split_size_bytes: Option<u64>,
+	#[serde(default)]
+	pub split_row_count: Option<u64>,
+	#[serde(default)]
+	pub split_qps: Option<u64>,
+	#[serde(default)]
+	pub max_tablets: Option<u64>,
+}
+fn default_load_metrics_staleness_ms() -> u64 {
+	60_000
 }
 impl Default for Settings {
 	fn default() -> Self {
@@ -84,6 +101,13 @@ impl Default for Settings {
 			missing_worker_ms: 120_000,
 			planned_stop_missing_worker_ms: 600_000,
 			max_disk_probes: 4,
+			load_policy: TabletLoadPolicy::HashWidth,
+			min_rebalance_improvement_ppm: 0,
+			load_metrics_staleness_ms: default_load_metrics_staleness_ms(),
+			split_size_bytes: None,
+			split_row_count: None,
+			split_qps: None,
+			max_tablets: None,
 		}
 	}
 }
@@ -145,6 +169,9 @@ pub struct Balancing {
 	/// their order until the grant changes, so other tablets get a turn first.
 	#[serde(default)]
 	pub(super) replaced_owner_retry_at: BTreeMap<(Id, u64), u64>,
+	/// Latest maintainer-reported workload metrics per tablet; in memory only.
+	#[serde(default)]
+	tablet_metrics: BTreeMap<Id, placement::TabletLoadMetrics>,
 	pub search: Option<placement::Search>,
 	armed_at: Option<u64>,
 }
@@ -160,8 +187,23 @@ impl Balancing {
 			absent_since_boot_ms: BTreeMap::new(),
 			pending_absence: BTreeMap::new(),
 			replaced_owner_retry_at: BTreeMap::new(),
+			tablet_metrics: BTreeMap::new(),
 			search: None,
 			armed_at: None,
+		}
+	}
+	/// Records a newer workload snapshot for `tablet_id`.
+	pub(in crate::tablet_coordinator_machine) fn record_load_metrics(
+		&mut self,
+		tablet_id: Id,
+		metrics: placement::TabletLoadMetrics,
+	) {
+		let should_replace = self
+			.tablet_metrics
+			.get(&tablet_id)
+			.is_none_or(|existing| metrics.observed_boot_ms >= existing.observed_boot_ms);
+		if should_replace {
+			self.tablet_metrics.insert(tablet_id, metrics);
 		}
 	}
 	/// Sets the initial switch position before the balancer has observed anything.
@@ -609,6 +651,16 @@ impl Balancing {
 			.iter()
 			.filter_map(|entry| entry.permitted_at.map(|_| entry.worker_id))
 			.collect();
+		let current_tablets: BTreeSet<Id> = manifest.tablets.iter().map(|t| t.id).collect();
+		self.tablet_metrics
+			.retain(|id, _| current_tablets.contains(id));
+		let staleness_ms = self.settings.load_metrics_staleness_ms;
+		let tablet_metrics: BTreeMap<Id, placement::TabletLoadMetrics> = self
+			.tablet_metrics
+			.iter()
+			.filter(|(_, m)| now.saturating_sub(m.observed_boot_ms) <= staleness_ms)
+			.map(|(id, m)| (*id, *m))
+			.collect();
 		placement::Input {
 			require_zone_labels: self.require_zone_labels,
 			available,
@@ -617,6 +669,13 @@ impl Balancing {
 			missing_disks: self.missing_disks(now),
 			tablets_per_core: self.settings.tablets_per_core,
 			discretionary: self.enabled,
+			load_policy: self.settings.load_policy,
+			min_rebalance_improvement_ppm: self.settings.min_rebalance_improvement_ppm,
+			split_size_bytes: self.settings.split_size_bytes,
+			split_row_count: self.settings.split_row_count,
+			split_qps: self.settings.split_qps,
+			max_tablets: self.settings.max_tablets,
+			tablet_metrics,
 		}
 	}
 	fn arm(&mut self, now: u64, effects: &mut Effects) {

@@ -777,6 +777,13 @@ fn balancing_settings(
 			missing_worker_ms: config.missing_worker_ms,
 			planned_stop_missing_worker_ms: config.planned_stop_missing_worker_ms(),
 			max_disk_probes: config.max_disk_probes,
+			load_policy: config.load_policy,
+			min_rebalance_improvement_ppm: config.min_rebalance_improvement_ppm,
+			load_metrics_staleness_ms: config.load_metrics_staleness_ms,
+			split_size_bytes: config.split_size_bytes,
+			split_row_count: config.split_row_count,
+			split_qps: config.split_qps,
+			max_tablets: config.max_tablets,
 		},
 	)
 }

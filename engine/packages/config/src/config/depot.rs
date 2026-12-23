@@ -1317,6 +1317,29 @@ impl DepotConfig {
 	}
 }
 
+/// Which metric weights tablet replica and maintainer load during automatic balancing.
+#[derive(Debug, Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Hash, Default, JsonSchema)]
+#[serde(tag = "mode", rename_all = "snake_case")]
+pub enum TabletLoadPolicy {
+	/// Default Rivet behavior: weight replicas and maintainers by 128-bit hash-range width.
+	#[default]
+	HashWidth,
+	/// Weight replicas and maintainers by stored size in bytes.
+	SizeBytes,
+	/// Weight replicas and maintainers by live row count.
+	RowCount,
+	/// Weight replicas and maintainers by smoothed queries/ops per second (milli-QPS).
+	Qps,
+	/// Separate weights for storage (replicas) and compute/IO (maintainers).
+	Weighted {
+		replica_size_weight: u32,
+		replica_rows_weight: u32,
+		maintainer_qps_weight: u32,
+		maintainer_rows_weight: u32,
+		maintainer_size_weight: u32,
+	},
+}
+
 /// Static partition placement policy; membership and lease timings remain topology-owned.
 #[derive(Debug, Serialize, Deserialize, Clone, JsonSchema)]
 #[serde(default, deny_unknown_fields)]
@@ -1344,6 +1367,21 @@ pub struct TabletBalancingConfig {
 	pub planned_stop_missing_worker_ms: Option<u64>,
 	/// Maximum concurrent disk admission requests made by the partition coordinator.
 	pub max_disk_probes: u32,
+	/// Metric policy used to weight tablet load when balancing replicas and maintainers.
+	pub load_policy: TabletLoadPolicy,
+	/// Minimum relative improvement in `sum(load^2 / capacity)`, in parts per million, required
+	/// for a discretionary rebalance or grant move. Prevents oscillation on noisy QPS metrics.
+	pub min_rebalance_improvement_ppm: u64,
+	/// Maximum age of a maintainer's load metrics observation before it is treated as stale.
+	pub load_metrics_staleness_ms: u64,
+	/// Optional byte size threshold that triggers a tablet split even at target tablet count.
+	pub split_size_bytes: Option<u64>,
+	/// Optional row count threshold that triggers a tablet split even at target tablet count.
+	pub split_row_count: Option<u64>,
+	/// Optional milli-QPS threshold that triggers a tablet split even at target tablet count.
+	pub split_qps: Option<u64>,
+	/// Optional hard cap on total tablets for policy-triggered splits.
+	pub max_tablets: Option<u64>,
 }
 impl Default for TabletBalancingConfig {
 	fn default() -> Self {
@@ -1354,6 +1392,13 @@ impl Default for TabletBalancingConfig {
 			missing_worker_ms: 120_000,
 			planned_stop_missing_worker_ms: None,
 			max_disk_probes: 4,
+			load_policy: TabletLoadPolicy::HashWidth,
+			min_rebalance_improvement_ppm: 0,
+			load_metrics_staleness_ms: 60_000,
+			split_size_bytes: None,
+			split_row_count: None,
+			split_qps: None,
+			max_tablets: None,
 		}
 	}
 }
@@ -1385,6 +1430,7 @@ impl TabletBalancingConfig {
 			&[
 				("destination_stability_ms", self.destination_stability_ms),
 				("missing_worker_ms", self.missing_worker_ms),
+				("load_metrics_staleness_ms", self.load_metrics_staleness_ms),
 			],
 		)?;
 		if let Some(planned_ms) = self.planned_stop_missing_worker_ms {
@@ -1397,6 +1443,33 @@ impl TabletBalancingConfig {
 					planned_ms,
 				)],
 			)?;
+		}
+		for (name, value) in [
+			("split_size_bytes", self.split_size_bytes),
+			("split_row_count", self.split_row_count),
+			("split_qps", self.split_qps),
+			("max_tablets", self.max_tablets),
+		] {
+			if let Some(v) = value {
+				ensure_positive("storage.balancing", &[(name, v)])?;
+			}
+		}
+		if let TabletLoadPolicy::Weighted {
+			replica_size_weight,
+			replica_rows_weight,
+			maintainer_qps_weight,
+			maintainer_rows_weight,
+			maintainer_size_weight,
+		} = self.load_policy
+		{
+			anyhow::ensure!(
+				replica_size_weight > 0 || replica_rows_weight > 0,
+				"storage.balancing.load_policy weighted replica weights must not both be zero"
+			);
+			anyhow::ensure!(
+				maintainer_qps_weight > 0 || maintainer_rows_weight > 0 || maintainer_size_weight > 0,
+				"storage.balancing.load_policy weighted maintainer weights must not all be zero"
+			);
 		}
 		Ok(())
 	}

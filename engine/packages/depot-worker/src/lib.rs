@@ -49,7 +49,7 @@ mod signals;
 /// The tablet balancing policy the coordinator reads.
 #[cfg(not(target_arch = "wasm32"))]
 pub mod balancing_config {
-	pub use rivet_config::config::TabletBalancingConfig;
+	pub use rivet_config::config::{TabletBalancingConfig, TabletLoadPolicy};
 }
 #[cfg(target_arch = "wasm32")]
 #[path = "balancing_config_wasm.rs"]

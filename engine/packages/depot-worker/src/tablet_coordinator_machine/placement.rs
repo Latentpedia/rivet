@@ -1,6 +1,6 @@
 //! Pure, incremental search over existing split, replacement and grant operations.
 
-use crate::balancing_config::TabletBalancingConfig;
+use crate::balancing_config::{TabletBalancingConfig, TabletLoadPolicy};
 use num_bigint::BigInt;
 use rivet_data::generated::{
 	depot_tablet_manifest_v1::{Tablet, TabletManifest},
@@ -86,6 +86,73 @@ fn assigned_disk<'a>(tablet: &'a Tablet, worker: &Id) -> Option<&'a StorageWorke
 		.find(|disk| disk.worker_id == *worker)
 }
 
+/// Per-tablet workload snapshot reported by the tablet maintainer for policy-driven balancing.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct TabletLoadMetrics {
+	pub size_bytes: u64,
+	pub row_count: u64,
+	/// EWMA-smoothed queries/operations per second multiplied by 1000.
+	pub qps_milli: u64,
+	/// Monotonic boot clock timestamp when this snapshot was observed.
+	pub observed_boot_ms: u64,
+}
+
+/// Computes a positive replica weight for `tablet` under `policy`. Always returns >= 1 so empty
+/// tablets still participate in spreading.
+pub fn replica_weight(
+	policy: TabletLoadPolicy,
+	metrics: Option<&TabletLoadMetrics>,
+	tablet: &Tablet,
+) -> BigInt {
+	match policy {
+		TabletLoadPolicy::HashWidth => width(&tablet.hash_range),
+		TabletLoadPolicy::SizeBytes => BigInt::from(metrics.map_or(1, |m| m.size_bytes.max(1))),
+		TabletLoadPolicy::RowCount => BigInt::from(metrics.map_or(1, |m| m.row_count.max(1))),
+		TabletLoadPolicy::Qps => BigInt::from(metrics.map_or(1, |m| m.qps_milli.max(1))),
+		TabletLoadPolicy::Weighted {
+			replica_size_weight,
+			replica_rows_weight,
+			..
+		} => {
+			let Some(m) = metrics else {
+				return BigInt::from(1);
+			};
+			let weighted = u128::from(m.size_bytes) * u128::from(replica_size_weight)
+				+ u128::from(m.row_count) * u128::from(replica_rows_weight);
+			BigInt::from(weighted.max(1))
+		}
+	}
+}
+
+/// Computes a positive maintainer weight for `tablet` under `policy`. Always returns >= 1 so
+/// idle tablets still spread across maintainers.
+pub fn maintainer_weight(
+	policy: TabletLoadPolicy,
+	metrics: Option<&TabletLoadMetrics>,
+	tablet: &Tablet,
+) -> BigInt {
+	match policy {
+		TabletLoadPolicy::HashWidth => width(&tablet.hash_range),
+		TabletLoadPolicy::SizeBytes => BigInt::from(metrics.map_or(1, |m| m.size_bytes.max(1))),
+		TabletLoadPolicy::RowCount => BigInt::from(metrics.map_or(1, |m| m.row_count.max(1))),
+		TabletLoadPolicy::Qps => BigInt::from(metrics.map_or(1, |m| m.qps_milli.max(1))),
+		TabletLoadPolicy::Weighted {
+			maintainer_qps_weight,
+			maintainer_rows_weight,
+			maintainer_size_weight,
+			..
+		} => {
+			let Some(m) = metrics else {
+				return BigInt::from(1);
+			};
+			let weighted = u128::from(m.qps_milli) * u128::from(maintainer_qps_weight)
+				+ u128::from(m.row_count) * u128::from(maintainer_rows_weight)
+				+ u128::from(m.size_bytes) * u128::from(maintainer_size_weight);
+			BigInt::from(weighted.max(1))
+		}
+	}
+}
+
 /// Observations are supplied by the coordinator. They never authorize storage mutations.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct Input {
@@ -104,6 +171,28 @@ pub struct Input {
 	/// replacements and grant moves. Repair never depends on it: replacing a dead or stopping
 	/// replica, growing a replica set below its target size and repairing zone spread run either way.
 	pub discretionary: bool,
+	/// Load-weighting policy for replica and maintainer placement.
+	#[serde(default)]
+	pub load_policy: TabletLoadPolicy,
+	/// Minimum relative improvement in `sum(load^2 / capacity)`, in parts per million, required
+	/// for a discretionary rebalance or grant move.
+	#[serde(default)]
+	pub min_rebalance_improvement_ppm: u64,
+	/// Optional byte size threshold that triggers a tablet split even at target tablet count.
+	#[serde(default)]
+	pub split_size_bytes: Option<u64>,
+	/// Optional row count threshold that triggers a tablet split even at target tablet count.
+	#[serde(default)]
+	pub split_row_count: Option<u64>,
+	/// Optional milli-QPS threshold that triggers a tablet split even at target tablet count.
+	#[serde(default)]
+	pub split_qps: Option<u64>,
+	/// Optional hard cap on total tablets for policy-triggered splits.
+	#[serde(default)]
+	pub max_tablets: Option<u64>,
+	/// Fresh (already staleness-filtered) per-tablet workload snapshots.
+	#[serde(default)]
+	pub tablet_metrics: BTreeMap<Id, TabletLoadMetrics>,
 }
 
 impl Input {
@@ -321,12 +410,21 @@ impl Search {
 			.map(|pause| pause.tablet_id)
 			.collect();
 		for tablet in &manifest.tablets {
-			let size = width(&tablet.hash_range);
+			let rep_weight = replica_weight(
+				input.load_policy,
+				input.tablet_metrics.get(&tablet.id),
+				tablet,
+			);
+			let mnt_weight = maintainer_weight(
+				input.load_policy,
+				input.tablet_metrics.get(&tablet.id),
+				tablet,
+			);
 			if tablet.hash_range.midpoint().is_some()
 				&& !paused.contains(&tablet.id)
-				&& size > widest_split_width
+				&& rep_weight > widest_split_width
 			{
-				widest_split_width = size.clone();
+				widest_split_width = rep_weight.clone();
 			}
 			let members = match &tablet.replica_set.phase {
 				TabletPhase::Stable => &tablet.replica_set.members,
@@ -334,10 +432,10 @@ impl Search {
 				TabletPhase::Joint(phase) => &phase.next,
 			};
 			for worker in members {
-				loads.entry(*worker).or_default().0 += &size;
+				loads.entry(*worker).or_default().0 += &rep_weight;
 			}
 			if let Some(worker) = tablet.maintainer {
-				loads.entry(worker).or_default().1 += &size;
+				loads.entry(worker).or_default().1 += &mnt_weight;
 			}
 		}
 		let capacity: u64 = input
@@ -423,6 +521,71 @@ impl Search {
 			after.known as i8 - before.known as i8,
 		)
 	}
+	fn replica_weight(&self, tablet: &Tablet) -> BigInt {
+		replica_weight(
+			self.input.load_policy,
+			self.input.tablet_metrics.get(&tablet.id),
+			tablet,
+		)
+	}
+
+	fn maintainer_weight(&self, tablet: &Tablet) -> BigInt {
+		maintainer_weight(
+			self.input.load_policy,
+			self.input.tablet_metrics.get(&tablet.id),
+			tablet,
+		)
+	}
+
+	/// Whether `tablet` breaches any configured policy split threshold.
+	fn exceeds_split_threshold(&self, tablet: &Tablet) -> bool {
+		let Some(metrics) = self.input.tablet_metrics.get(&tablet.id) else {
+			return false;
+		};
+		self.input
+			.split_size_bytes
+			.is_some_and(|limit| metrics.size_bytes > limit)
+			|| self
+				.input
+				.split_row_count
+				.is_some_and(|limit| metrics.row_count > limit)
+			|| self
+				.input
+				.split_qps
+				.is_some_and(|limit| metrics.qps_milli > limit)
+	}
+
+	/// Returns true when `delta` strictly reduces `sum(load^2 / capacity)` by at least
+	/// `min_rebalance_improvement_ppm` parts per million of the current total cost.
+	fn meets_hysteresis(&self, delta: &Delta, maintainer: bool) -> bool {
+		if *delta >= Delta::zero() {
+			return false;
+		}
+		if self.input.min_rebalance_improvement_ppm == 0 {
+			return true;
+		}
+		// Compute current total cost = sum(load^2 / cap) over a common denominator.
+		let mut cost_num = BigInt::from(0);
+		let mut cost_den = BigInt::from(1);
+		for (worker, pair) in &self.loads {
+			let load = if maintainer { &pair.1 } else { &pair.0 };
+			if *load == BigInt::from(0) {
+				continue;
+			}
+			let cap = BigInt::from(self.capacity_millicores(worker));
+			cost_num = cost_num * &cap + load * load * &cost_den;
+			cost_den *= cap;
+		}
+		if cost_num == BigInt::from(0) {
+			return true;
+		}
+		// Require (-delta.numerator / delta.denominator) * 1_000_000 >= (cost_num / cost_den) * ppm
+		let reduction = -&delta.numerator;
+		let lhs = reduction * &cost_den * 1_000_000u64;
+		let rhs = cost_num * delta.denominator * self.input.min_rebalance_improvement_ppm;
+		lhs >= rhs
+	}
+
 	fn delta(&self, leaving: Id, joining: Id, size: &BigInt, maintainer: bool) -> Delta {
 		if leaving == joining {
 			return Delta::zero();
@@ -478,22 +641,29 @@ impl Search {
 		{
 			return;
 		}
-		let size = width(&tablet.hash_range);
+		let rep_weight = self.replica_weight(tablet);
+		let mnt_weight = self.maintainer_weight(tablet);
+		let under_tablet_cap = self
+			.input
+			.max_tablets
+			.is_none_or(|cap| self.projected_tablets < cap);
+		let want_split = (self.projected_tablets < self.desired_tablets
+			&& rep_weight == self.widest_split_width)
+			|| (under_tablet_cap && self.exceeds_split_threshold(tablet));
 		if !manifest
 			.stopping
 			.iter()
 			.any(|entry| tablet.replica_set.members.contains(&entry.worker_id))
 			&& !self.destinations.is_empty()
-			&& self.projected_tablets < self.desired_tablets
 			&& self.projected_tablets == manifest.tablets.len() as u64
-			&& size == self.widest_split_width
+			&& want_split
 			&& let Some(midpoint) = tablet.hash_range.midpoint()
 		{
 			self.offer(Candidate {
 				priority: 2,
 				zone_gain: (0, 0),
 				replicas: Delta {
-					numerator: -&size,
+					numerator: -&rep_weight,
 					denominator: 1,
 				},
 				maintainers: Delta::zero(),
@@ -511,8 +681,8 @@ impl Search {
 			{
 				continue;
 			}
-			let delta = self.delta(owner, *worker, &size, true);
-			if delta < Delta::zero() {
+			let delta = self.delta(owner, *worker, &mnt_weight, true);
+			if self.meets_hysteresis(&delta, true) {
 				self.offer(Candidate {
 					priority: 3,
 					zone_gain: (0, 0),
@@ -613,7 +783,7 @@ impl Search {
 				.iter()
 				.all(|id| self.available(tablet, id))
 		{
-			let size = width(&tablet.hash_range);
+			let size = self.replica_weight(tablet);
 			let load = self
 				.loads
 				.get(&joining)
@@ -677,8 +847,9 @@ impl Search {
 		if owner_waits_for_handoff && leaving == owner {
 			return;
 		}
-		let size = width(&tablet.hash_range);
-		let replicas = self.delta(leaving, joining, &size, false);
+		let rep_weight = self.replica_weight(tablet);
+		let mnt_weight = self.maintainer_weight(tablet);
+		let replicas = self.delta(leaving, joining, &rep_weight, false);
 		let draining = manifest
 			.stopping
 			.iter()
@@ -707,7 +878,7 @@ impl Search {
 		let zone_repair = zone_gain > (0, 0);
 		if !required
 			&& !draining
-			&& (zone_gain < (0, 0) || (!zone_repair && replicas >= Delta::zero()))
+			&& (zone_gain < (0, 0) || (!zone_repair && !self.meets_hysteresis(&replicas, false)))
 		{
 			return;
 		}
@@ -741,8 +912,8 @@ impl Search {
 			.copied()
 			.filter(|id| *id != leaving && may_maintain(id) && self.reads_marks(tablet, id))
 			.min_by(|a, b| {
-				self.delta(owner, *a, &size, true)
-					.cmp(&self.delta(owner, *b, &size, true))
+				self.delta(owner, *a, &mnt_weight, true)
+					.cmp(&self.delta(owner, *b, &mnt_weight, true))
 					.then(a.cmp(b))
 			})
 			.or_else(|| {
@@ -777,7 +948,7 @@ impl Search {
 			},
 			zone_gain,
 			replicas,
-			maintainers: self.delta(owner, maintainer, &size, true),
+			maintainers: self.delta(owner, maintainer, &mnt_weight, true),
 			key: [tablet.id, leaving, joining, maintainer],
 			action: Action::Replace {
 				tablet: tablet.id,
@@ -846,4 +1017,278 @@ fn retains_stopping(manifest: &TabletManifest, tablet: &Tablet) -> bool {
 			.iter()
 			.any(|entry| entry.worker_id == *id && entry.permitted_at.is_none())
 	})
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+	use rivet_data::generated::shared_depot_types_v1::TabletReplicaSet;
+
+	fn worker_id(n: u8) -> Id {
+		[n; 16]
+	}
+
+	fn disk_id(n: u8) -> Id {
+		[n.wrapping_add(100); 16]
+	}
+
+	fn tablet(n: u8, start: u128, end: Option<u128>, members: &[u8], owner: u8) -> Tablet {
+		Tablet {
+			id: worker_id(n),
+			hash_range: PartitionKeyHashRange {
+				start: start.to_be_bytes(),
+				end: end.map(u128::to_be_bytes),
+			},
+			maintainer: Some(worker_id(owner)),
+			tablet_grant_epoch: 1,
+			granted_at: 0,
+			replica_set: TabletReplicaSet {
+				disks: members
+					.iter()
+					.map(|m| StorageWorkerDisk {
+						worker_id: worker_id(*m),
+						disk_incarnation: disk_id(*m),
+					})
+					.collect(),
+				tablet_replica_set_version: 1,
+				members: members.iter().map(|m| worker_id(*m)).collect(),
+				phase: TabletPhase::Stable,
+			},
+			phase_started_at: 0,
+			split: None,
+			parent_tablet_id: None,
+			parent_range_start: None,
+			version_marks: Vec::new(),
+		}
+	}
+
+	fn manifest(tablets: Vec<Tablet>) -> TabletManifest {
+		TabletManifest {
+			tablet_manifest_version: 1,
+			tablets,
+			retired_tablets: Vec::new(),
+			stopping: Vec::new(),
+			paused: Vec::new(),
+		}
+	}
+
+	fn input(workers: &[u8], policy: TabletLoadPolicy) -> Input {
+		let mut available = BTreeMap::new();
+		let mut destinations = BTreeSet::new();
+		for w in workers {
+			available.insert(
+				worker_id(*w),
+				Worker {
+					zone: None,
+					capacity_millicores: TabletBalancingConfig::MILLICORES_PER_CORE,
+					disk_incarnation: disk_id(*w),
+					versions: None,
+				},
+			);
+			destinations.insert(worker_id(*w));
+		}
+		Input {
+			require_zone_labels: false,
+			available,
+			destinations,
+			permitted_stops: BTreeSet::new(),
+			missing_disks: BTreeSet::new(),
+			tablets_per_core: 1,
+			discretionary: true,
+			load_policy: policy,
+			min_rebalance_improvement_ppm: 0,
+			split_size_bytes: None,
+			split_row_count: None,
+			split_qps: None,
+			max_tablets: None,
+			tablet_metrics: BTreeMap::new(),
+		}
+	}
+
+	fn run_search(manifest: &TabletManifest, input: Input) -> Option<Action> {
+		let mut search = Search::new(manifest, input);
+		while !search.complete {
+			if let Some(action) = search.step(manifest, 1024) {
+				return Some(action);
+			}
+		}
+		None
+	}
+
+	#[test]
+	fn hash_width_matches_legacy_default() {
+		let half = 1u128 << 127;
+		let t = tablet(1, 0, Some(half), &[1, 2, 3], 1);
+		assert_eq!(
+			replica_weight(TabletLoadPolicy::HashWidth, None, &t),
+			width(&t.hash_range)
+		);
+		assert_eq!(
+			maintainer_weight(TabletLoadPolicy::HashWidth, None, &t),
+			width(&t.hash_range)
+		);
+	}
+
+	#[test]
+	fn qps_policy_moves_hot_maintainer_grant_off_overloaded_worker() {
+		// 3 tablets on 3 workers (tablets_per_core = 1) so no target-count split preempts Grant.
+		let t1 = tablet(1, 0, Some(1u128 << 126), &[1, 2, 3], 1);
+		let t2 = tablet(2, 1u128 << 126, Some(1u128 << 127), &[1, 2, 3], 1);
+		let t3 = tablet(3, 1u128 << 127, None, &[1, 2, 3], 3);
+		let m = manifest(vec![t1, t2, t3]);
+
+		let mut inp = input(&[1, 2, 3], TabletLoadPolicy::Qps);
+		inp.tablet_metrics.insert(
+			worker_id(1),
+			TabletLoadMetrics {
+				size_bytes: 100,
+				row_count: 10,
+				qps_milli: 10_000,
+				observed_boot_ms: 1,
+			},
+		);
+		inp.tablet_metrics.insert(
+			worker_id(2),
+			TabletLoadMetrics {
+				size_bytes: 100,
+				row_count: 10,
+				qps_milli: 1_000,
+				observed_boot_ms: 1,
+			},
+		);
+		inp.tablet_metrics.insert(
+			worker_id(3),
+			TabletLoadMetrics {
+				size_bytes: 100,
+				row_count: 10,
+				qps_milli: 10_000,
+				observed_boot_ms: 1,
+			},
+		);
+
+		let action = run_search(&m, inp);
+		assert!(
+			matches!(action, Some(Action::Grant { tablet, maintainer }) if tablet == worker_id(1) && maintainer == worker_id(2)),
+			"expected hot tablet 1 grant to move from worker 1 to idle worker 2, got {action:?}"
+		);
+	}
+
+	#[test]
+	fn weighted_policy_separates_storage_and_compute_load() {
+		let t_big_cold = tablet(1, 0, Some(1u128 << 126), &[1, 2, 3], 1);
+		let t_small_hot = tablet(2, 1u128 << 126, Some(1u128 << 127), &[1, 2, 3], 1);
+		let t_anchor = tablet(3, 1u128 << 127, None, &[1, 2, 3], 3);
+		let m = manifest(vec![t_big_cold, t_small_hot, t_anchor]);
+
+		let policy = TabletLoadPolicy::Weighted {
+			replica_size_weight: 1,
+			replica_rows_weight: 0,
+			maintainer_qps_weight: 1,
+			maintainer_rows_weight: 0,
+			maintainer_size_weight: 0,
+		};
+		let big = TabletLoadMetrics {
+			size_bytes: 1_000_000,
+			row_count: 1000,
+			qps_milli: 10,
+			observed_boot_ms: 1,
+		};
+		let hot = TabletLoadMetrics {
+			size_bytes: 100,
+			row_count: 10,
+			qps_milli: 50_000,
+			observed_boot_ms: 1,
+		};
+		let anchor = TabletLoadMetrics {
+			size_bytes: 100,
+			row_count: 10,
+			qps_milli: 50_000,
+			observed_boot_ms: 1,
+		};
+		assert!(
+			replica_weight(policy, Some(&big), &m.tablets[0])
+				> replica_weight(policy, Some(&hot), &m.tablets[1])
+		);
+		assert!(
+			maintainer_weight(policy, Some(&hot), &m.tablets[1])
+				> maintainer_weight(policy, Some(&big), &m.tablets[0])
+		);
+
+		let mut inp = input(&[1, 2, 3], policy);
+		inp.tablet_metrics.insert(worker_id(1), big);
+		inp.tablet_metrics.insert(worker_id(2), hot);
+		inp.tablet_metrics.insert(worker_id(3), anchor);
+		let action = run_search(&m, inp);
+		assert!(
+			matches!(action, Some(Action::Grant { maintainer, .. }) if maintainer == worker_id(2)),
+			"expected weighted policy to move a grant from overloaded worker 1 to idle worker 2, got {action:?}"
+		);
+	}
+
+	#[test]
+	fn hysteresis_blocks_small_improvement_moves() {
+		let t1 = tablet(1, 0, Some(1u128 << 126), &[1, 2, 3], 1);
+		let t2 = tablet(2, 1u128 << 126, Some(1u128 << 127), &[1, 2, 3], 2);
+		let t3 = tablet(3, 1u128 << 127, None, &[1, 2, 3], 3);
+		let m = manifest(vec![t1, t2, t3]);
+
+		let mut inp = input(&[1, 2, 3], TabletLoadPolicy::RowCount);
+		inp.tablet_metrics.insert(
+			worker_id(1),
+			TabletLoadMetrics {
+				size_bytes: 100,
+				row_count: 102,
+				qps_milli: 10,
+				observed_boot_ms: 1,
+			},
+		);
+		inp.tablet_metrics.insert(
+			worker_id(2),
+			TabletLoadMetrics {
+				size_bytes: 100,
+				row_count: 100,
+				qps_milli: 10,
+				observed_boot_ms: 1,
+			},
+		);
+		inp.tablet_metrics.insert(
+			worker_id(3),
+			TabletLoadMetrics {
+				size_bytes: 100,
+				row_count: 100,
+				qps_milli: 10,
+				observed_boot_ms: 1,
+			},
+		);
+		// Slight imbalance won't move if hysteresis is huge.
+		inp.min_rebalance_improvement_ppm = 900_000;
+		assert_eq!(run_search(&m, inp), None);
+	}
+
+	#[test]
+	fn policy_split_triggers_when_tablet_exceeds_threshold_at_desired_count() {
+		let t1 = tablet(1, 0, Some(1u128 << 126), &[1, 2, 3], 1);
+		let t2 = tablet(2, 1u128 << 126, Some(1u128 << 127), &[1, 2, 3], 2);
+		let t3 = tablet(3, 1u128 << 127, None, &[1, 2, 3], 3);
+		let m = manifest(vec![t1, t2, t3]);
+
+		// 3 workers * 1 tablet/core = 3 desired tablets, already met.
+		let mut inp = input(&[1, 2, 3], TabletLoadPolicy::SizeBytes);
+		inp.split_size_bytes = Some(1_000_000);
+		inp.max_tablets = Some(16);
+		inp.tablet_metrics.insert(
+			worker_id(2),
+			TabletLoadMetrics {
+				size_bytes: 5_000_000,
+				row_count: 100,
+				qps_milli: 100,
+				observed_boot_ms: 1,
+			},
+		);
+		let action = run_search(&m, inp);
+		assert!(
+			matches!(action, Some(Action::Split { tablet, .. }) if tablet == worker_id(2)),
+			"expected hot tablet 2 to split due to size threshold, got {action:?}"
+		);
+	}
 }

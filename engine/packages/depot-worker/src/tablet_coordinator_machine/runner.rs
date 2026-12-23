@@ -939,6 +939,7 @@ impl Executor<TabletCoordinatorMachine> for ManifestExecutor {
 				| Event::Command { .. }
 				| Event::StorageWorkers { .. }
 				| Event::BalancingEnabled { .. }
+				| Event::TabletLoadMetrics { .. }
 				| Event::Stop => {
 					unreachable!("I/O response constructed above")
 				}

@@ -184,6 +184,22 @@ pub enum Event {
 	BalancingEnabled { enabled: bool },
 	/// **When**
 	///
+	/// A tablet maintainer reports a fresh workload snapshot (`size_bytes`, `row_count`,
+	/// `qps_milli`) for policy-driven balancing.
+	///
+	/// **State**
+	///
+	/// Retains the newest observation per tablet in memory; older timestamps are ignored.
+	///
+	/// **Effects**
+	///
+	/// None directly; the next balance drive restarts its search when metrics change.
+	TabletLoadMetrics {
+		tablet_id: [u8; 16],
+		metrics: super::placement::TabletLoadMetrics,
+	},
+	/// **When**
+	///
 	/// The singleton service loses authority or its owner requests shutdown.
 	///
 	/// **State**
@@ -210,6 +226,7 @@ impl rivet_state_machine::EventBody for Event {
 			Event::WriteManifestResponse { .. } => "write_manifest_response",
 			Event::StorageWorkers { .. } => "storage_workers",
 			Event::BalancingEnabled { .. } => "balancing_enabled",
+			Event::TabletLoadMetrics { .. } => "tablet_load_metrics",
 			Event::Stop => "stop",
 		}
 	}

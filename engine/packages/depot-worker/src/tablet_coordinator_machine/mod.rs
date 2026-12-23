@@ -224,6 +224,13 @@ impl EphemeralStateMachine for TabletCoordinatorMachine {
 					);
 				}
 			}
+			RuntimeEvent::Input(Event::TabletLoadMetrics { tablet_id, metrics }) => {
+				if !matches!(state.phase, Phase::Stopped)
+					&& let Some(balance) = state.balancing.as_mut()
+				{
+					balance.record_load_metrics(tablet_id, metrics);
+				}
+			}
 			RuntimeEvent::Input(Event::Stop) => state.stop(effects),
 			RuntimeEvent::Timer(Timer::Operation(operation)) => state.timeout(operation, effects),
 			RuntimeEvent::Timer(Timer::Retry) => {
